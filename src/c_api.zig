@@ -1,0 +1,117 @@
+//! Zero-libc C-ABI v1 for libzmd.
+const std = @import("std");
+const zmd = @import("root.zig");
+
+const alloc = std.heap.smp_allocator;
+
+pub const ZMdStr = extern struct {
+    ptr: [*]const u8,
+    len: usize,
+};
+
+const empty_str: ZMdStr = .{ .ptr = "", .len = 0 };
+
+fn toStr(s: []const u8) ZMdStr {
+    return if (s.len == 0) empty_str else .{ .ptr = s.ptr, .len = s.len };
+}
+
+pub export fn zmd_abi_version() callconv(.c) u32 {
+    return zmd.abi_version;
+}
+
+pub export fn zmd_version() callconv(.c) [*:0]const u8 {
+    return zmd.version;
+}
+
+pub export fn zmd_to_html(input: ?[*]const u8, input_len: usize, safe_mode: bool) callconv(.c) ZMdStr {
+    const slice: []const u8 = if (input) |p| p[0..input_len] else "";
+    const html = zmd.toHtml(alloc, slice, .{ .safe = safe_mode }) catch return empty_str;
+    return if (html.len == 0) empty_str else .{ .ptr = html.ptr, .len = html.len };
+}
+
+pub export fn zmd_string_free(s: ZMdStr) callconv(.c) void {
+    if (s.len == 0) return;
+    alloc.free(s.ptr[0..s.len]);
+}
+
+pub export fn zmd_parse(input: ?[*]const u8, input_len: usize) callconv(.c) ?*zmd.Document {
+    const slice: []const u8 = if (input) |p| p[0..input_len] else "";
+    const doc_ptr = alloc.create(zmd.Document) catch return null;
+    doc_ptr.* = zmd.parse(alloc, slice) catch {
+        alloc.destroy(doc_ptr);
+        return null;
+    };
+    return doc_ptr;
+}
+
+pub export fn zmd_free(doc: ?*zmd.Document) callconv(.c) void {
+    const d = doc orelse return;
+    d.deinit();
+    alloc.destroy(d);
+}
+
+pub export fn zmd_doc_to_html(doc: ?*const zmd.Document, safe_mode: bool) callconv(.c) ZMdStr {
+    const d = doc orelse return empty_str;
+    const html = zmd.renderer.renderHtml(alloc, d, .{ .safe = safe_mode }) catch return empty_str;
+    return if (html.len == 0) empty_str else .{ .ptr = html.ptr, .len = html.len };
+}
+
+pub export fn zmd_doc_root(doc: ?*const zmd.Document) callconv(.c) ?*const zmd.Node {
+    const d = doc orelse return null;
+    return d.root;
+}
+
+pub export fn zmd_node_kind(node: ?*const zmd.Node) callconv(.c) u32 {
+    const n = node orelse return @backingInt(zmd.NodeKind.document);
+    return @backingInt(n.kind);
+}
+
+pub export fn zmd_node_first_child(node: ?*const zmd.Node) callconv(.c) ?*const zmd.Node {
+    const n = node orelse return null;
+    return n.first_child;
+}
+
+pub export fn zmd_node_next(node: ?*const zmd.Node) callconv(.c) ?*const zmd.Node {
+    const n = node orelse return null;
+    return n.next;
+}
+
+pub export fn zmd_node_literal(node: ?*const zmd.Node) callconv(.c) ZMdStr {
+    const n = node orelse return empty_str;
+    return toStr(n.literal.items);
+}
+
+pub export fn zmd_node_url(node: ?*const zmd.Node) callconv(.c) ZMdStr {
+    const n = node orelse return empty_str;
+    return toStr(n.url);
+}
+
+pub export fn zmd_node_title(node: ?*const zmd.Node) callconv(.c) ZMdStr {
+    const n = node orelse return empty_str;
+    return toStr(n.title);
+}
+
+pub export fn zmd_node_info(node: ?*const zmd.Node) callconv(.c) ZMdStr {
+    const n = node orelse return empty_str;
+    return toStr(n.info);
+}
+
+pub export fn zmd_node_heading_level(node: ?*const zmd.Node) callconv(.c) u8 {
+    const n = node orelse return 0;
+    return n.heading_level;
+}
+
+pub export fn zmd_node_list_ordered(node: ?*const zmd.Node) callconv(.c) bool {
+    const n = node orelse return false;
+    return n.list_type == .ordered;
+}
+
+pub export fn zmd_node_list_tight(node: ?*const zmd.Node) callconv(.c) bool {
+    const n = node orelse return false;
+    return n.list_tight;
+}
+
+pub export fn zmd_node_list_start(node: ?*const zmd.Node) callconv(.c) u32 {
+    const n = node orelse return 1;
+    return n.list_start;
+}
