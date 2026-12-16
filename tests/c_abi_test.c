@@ -23,6 +23,13 @@ int main(void) {
     assert(zmd_node_heading_level(h1) == 1);
     zmd_free(doc);
 
+    /* FFI boundary hardening */
+    assert(zmd_parse(NULL, 10) == NULL);
+    zmd_str_t bad_html = zmd_to_html(NULL, 10, false);
+    assert(bad_html.len == 0);
+    zmd_str_t null_str = { NULL, 10 };
+    zmd_string_free(null_str);
+
     printf("z-md C-ABI assertions OK!\n");
     return 0;
 }

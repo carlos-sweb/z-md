@@ -13,17 +13,23 @@ pub const Document = ast.Document;
 pub const Node = ast.Node;
 pub const NodeKind = ast.NodeKind;
 pub const ListType = ast.ListType;
+pub const ParseError = ast.ParseError;
 pub const RenderOptions = renderer.RenderOptions;
 
-pub const version = "0.1.0";
+pub const version = "0.1.1";
 pub const abi_version: u32 = 1;
 
-pub fn parse(backing_alloc: Allocator, input: []const u8) !Document {
+pub fn parse(backing_alloc: Allocator, input: []const u8) ParseError!Document {
     if (input.len > limits.max_input_bytes) return error.InputTooLarge;
     var doc = try Document.init(backing_alloc);
     errdefer doc.deinit();
-    try blocks.BlockParser.parse(&doc, input);
-    try inlines.processInlines(&doc);
+
+    var scratch_arena = std.heap.ArenaAllocator.init(backing_alloc);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
+
+    try blocks.BlockParser.parse(&doc, scratch, input);
+    try inlines.processInlines(&doc, scratch);
     return doc;
 }
 

@@ -1,6 +1,7 @@
-//! Arena-backed CommonMark 0.31.2 AST (Block & Inline nodes + Link Reference Map).
+//! Arena-backed CommonMark 0.31.2 AST (compact union payload + node_count limit).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const limits = @import("limits.zig");
 
 pub const NodeKind = enum(u8) {
     // Container blocks
@@ -36,47 +37,55 @@ pub const LinkRef = struct {
     title: []const u8,
 };
 
+pub const CodeBlockData = struct {
+    info: []const u8 = "",
+    fence_len: u32 = 0,
+    fence_offset: u16 = 0,
+    fence_char: u8 = 0,
+    is_fenced: bool = false,
+};
+
+pub const ListData = struct {
+    start: u32 = 1,
+    marker_offset: u16 = 0,
+    padding: u16 = 0,
+    list_type: ListType = .bullet,
+    delim: u8 = '.', // '.' or ')'
+    bullet: u8 = '-', // '-', '+', '*'
+    tight: bool = true,
+};
+
+pub const LinkData = struct {
+    url: []const u8 = "",
+    title: []const u8 = "",
+};
+
+pub const NodePayload = union {
+    none: void,
+    heading_level: u8,
+    html_block_type: u8,
+    code_block: CodeBlockData,
+    list: ListData,
+    link: LinkData,
+};
+
 pub const Node = struct {
     kind: NodeKind,
+    open: bool = true,
+    last_line_blank: bool = false,
+    last_line_checked: bool = false,
+
     parent: ?*Node = null,
     first_child: ?*Node = null,
     last_child: ?*Node = null,
     prev: ?*Node = null,
     next: ?*Node = null,
 
-    // Block parser state
-    open: bool = true,
-    last_line_blank: bool = false,
-    last_line_checked: bool = false,
-
-    // Raw text content (for leaf blocks during Phase 1, or inline text/code/html)
+    /// Raw text content (for leaf blocks during Phase 1, or inline text/code/html).
     literal: std.ArrayListUnmanaged(u8) = .empty,
 
-    // Heading level (1..6)
-    heading_level: u8 = 0,
-
-    // Code block fields
-    is_fenced: bool = false,
-    fence_char: u8 = 0,
-    fence_len: usize = 0,
-    fence_offset: usize = 0,
-    info: []const u8 = "",
-
-    // HTML block type (1..7)
-    html_block_type: u8 = 0,
-
-    // List / Item fields
-    list_type: ListType = .bullet,
-    list_tight: bool = true,
-    list_start: u32 = 1,
-    list_delim: u8 = '.', // '.' or ')'
-    list_bullet: u8 = '-', // '-', '+', '*'
-    list_marker_offset: usize = 0,
-    list_padding: usize = 0,
-
-    // Link / Image fields
-    url: []const u8 = "",
-    title: []const u8 = "",
+    /// Compact kind-specific payload (eliminates ~150+ wasted bytes per text/para node).
+    data: NodePayload = .{ .none = {} },
 
     pub fn appendChild(self: *Node, child: *Node) void {
         child.unlink();
@@ -141,12 +150,20 @@ pub const Node = struct {
     }
 };
 
+pub const ParseError = error{
+    InputTooLarge,
+    NodeLimitExceeded,
+    DepthLimitExceeded,
+    OutOfMemory,
+};
+
 pub const Document = struct {
     arena: std.heap.ArenaAllocator,
     root: *Node,
     refmap: std.StringHashMapUnmanaged(LinkRef) = .empty,
+    node_count: usize = 0,
 
-    pub fn init(backing: Allocator) !Document {
+    pub fn init(backing: Allocator) ParseError!Document {
         var arena = std.heap.ArenaAllocator.init(backing);
         errdefer arena.deinit();
         const alloc = arena.allocator();
@@ -156,6 +173,7 @@ pub const Document = struct {
             .arena = arena,
             .root = root,
             .refmap = .empty,
+            .node_count = 1,
         };
     }
 
@@ -167,9 +185,22 @@ pub const Document = struct {
         return self.arena.allocator();
     }
 
-    pub fn createNode(self: *Document, kind: NodeKind) !*Node {
+    pub fn createNode(self: *Document, kind: NodeKind) ParseError!*Node {
+        if (self.node_count >= limits.max_nodes) return error.NodeLimitExceeded;
+        self.node_count += 1;
         const n = try self.allocator().create(Node);
-        n.* = .{ .kind = kind, .open = true };
+        n.* = .{
+            .kind = kind,
+            .open = true,
+            .data = switch (kind) {
+                .heading => .{ .heading_level = 0 },
+                .html_block => .{ .html_block_type = 0 },
+                .code_block => .{ .code_block = .{} },
+                .list, .item => .{ .list = .{} },
+                .link, .image => .{ .link = .{} },
+                else => .{ .none = {} },
+            },
+        };
         return n;
     }
 };

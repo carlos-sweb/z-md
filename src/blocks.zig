@@ -1,18 +1,22 @@
 //! Phase 1: CommonMark 0.31.2 Block Structure Parser (Appendix A).
 //! Implements exact 4-column tab stops, container continuation, leaf blocks,
-//! HTML blocks (types 1-7), link reference definitions, and tight/loose lists.
+//! binary-searched HTML blocks (types 1-7), link reference definitions, tight/loose
+//! lists, scratch-arena temporaries, and nesting-depth enforcement.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const ent = @import("entities.zig");
+const limits = @import("limits.zig");
 
 pub const BlockParser = struct {
     doc: *ast.Document,
     alloc: Allocator,
+    scratch: Allocator,
     tip: *ast.Node,
     oldtip: *ast.Node,
     last_matched_container: *ast.Node,
     all_closed: bool = true,
+    tip_depth: usize = 0,
 
     // Current line state
     line: []const u8 = "",
@@ -25,30 +29,32 @@ pub const BlockParser = struct {
     blank: bool = false,
     partially_consumed_tab: bool = false,
 
-    pub fn parse(doc: *ast.Document, input: []const u8) !void {
+    pub fn parse(doc: *ast.Document, scratch: Allocator, input: []const u8) ast.ParseError!void {
         const alloc = doc.allocator();
         var bp = BlockParser{
             .doc = doc,
             .alloc = alloc,
+            .scratch = scratch,
             .tip = doc.root,
             .oldtip = doc.root,
             .last_matched_container = doc.root,
+            .tip_depth = 0,
         };
 
-        // Preprocess NUL bytes -> U+FFFD if any exist
+        // Preprocess NUL bytes -> U+FFFD in scratch arena (zero dead memory in Document)
         const clean: []const u8 = if (std.mem.indexOfScalar(u8, input, 0) != null) blk: {
             var buf: std.ArrayListUnmanaged(u8) = .empty;
+            try buf.ensureTotalCapacity(scratch, input.len);
             for (input) |b| {
                 if (b == 0) {
-                    try buf.appendSlice(alloc, "\xEF\xBF\xBD");
+                    try buf.appendSlice(scratch, "\xEF\xBF\xBD");
                 } else {
-                    try buf.append(alloc, b);
+                    try buf.append(scratch, b);
                 }
             }
             break :blk buf.items;
         } else input;
 
-        // Feed line by line (handling \r\n, \r, \n)
         var i: usize = 0;
         while (i < clean.len) {
             const line_start = i;
@@ -65,7 +71,6 @@ pub const BlockParser = struct {
             try bp.incorporateLine(line);
         }
 
-        // Finalize all remaining open blocks up to root
         while (bp.tip != doc.root) {
             try bp.finalize(bp.tip);
             bp.tip = bp.tip.parent orelse doc.root;
@@ -128,7 +133,7 @@ pub const BlockParser = struct {
         self.partially_consumed_tab = false;
     }
 
-    fn incorporateLine(self: *BlockParser, line: []const u8) !void {
+    fn incorporateLine(self: *BlockParser, line: []const u8) ast.ParseError!void {
         self.line = line;
         self.offset = 0;
         self.column = 0;
@@ -160,19 +165,19 @@ pub const BlockParser = struct {
                 .item => {
                     if (self.blank) {
                         if (container.first_child == null) {
-                            // Blank line after empty list item closes the item
                             all_matched = false;
                         } else {
                             self.advanceNextNonspace();
                         }
-                    } else if (self.indent >= container.list_marker_offset + container.list_padding) {
-                        self.advanceOffset(container.list_marker_offset + container.list_padding, true);
+                    } else if (self.indent >= @as(usize, container.data.list.marker_offset) + @as(usize, container.data.list.padding)) {
+                        self.advanceOffset(@as(usize, container.data.list.marker_offset) + @as(usize, container.data.list.padding), true);
                     } else {
                         all_matched = false;
                     }
                 },
                 .code_block => {
-                    if (!container.is_fenced) {
+                    const cb = &container.data.code_block;
+                    if (!cb.is_fenced) {
                         if (self.indent >= 4) {
                             self.advanceOffset(4, true);
                         } else if (self.blank) {
@@ -181,21 +186,19 @@ pub const BlockParser = struct {
                             all_matched = false;
                         }
                     } else {
-                        // Check for closing code fence
-                        if (!self.indented and self.next_nonspace < self.line.len and self.line[self.next_nonspace] == container.fence_char) {
+                        if (!self.indented and self.next_nonspace < self.line.len and self.line[self.next_nonspace] == cb.fence_char) {
                             var flen: usize = 0;
                             var k = self.next_nonspace;
-                            while (k < self.line.len and self.line[k] == container.fence_char) : (k += 1) {
+                            while (k < self.line.len and self.line[k] == cb.fence_char) : (k += 1) {
                                 flen += 1;
                             }
-                            if (flen >= container.fence_len and isRestBlank(self.line[k..])) {
+                            if (flen >= cb.fence_len and isRestBlank(self.line[k..])) {
                                 try self.finalize(container);
-                                self.tip = container.parent orelse self.doc.root;
+                                self.setTip(container.parent orelse self.doc.root);
                                 return;
                             }
                         }
-                        // Strip up to fence_offset spaces
-                        var strip = container.fence_offset;
+                        var strip: usize = cb.fence_offset;
                         while (strip > 0 and self.offset < self.line.len and (self.line[self.offset] == ' ' or self.line[self.offset] == '\t')) {
                             self.advanceOffset(1, true);
                             strip -= 1;
@@ -203,7 +206,8 @@ pub const BlockParser = struct {
                     }
                 },
                 .html_block => {
-                    if (self.blank and (container.html_block_type == 6 or container.html_block_type == 7)) {
+                    const ht = container.data.html_block_type;
+                    if (self.blank and (ht == 6 or ht == 7)) {
                         all_matched = false;
                     }
                 },
@@ -232,7 +236,6 @@ pub const BlockParser = struct {
             self.findNextNonspace();
             if (!self.indented and self.next_nonspace < self.line.len) {
                 const c = self.line[self.next_nonspace];
-                // Quick reject chars that cannot start a special block
                 if (c != '>' and c != '#' and c != '`' and c != '~' and c != '<' and
                     c != '-' and c != '=' and c != '*' and c != '_' and c != '+' and
                     !std.ascii.isDigit(c))
@@ -259,10 +262,10 @@ pub const BlockParser = struct {
                     self.advanceNextNonspace();
                     self.offset = self.line.len;
                     container = try self.addChild(.heading);
-                    container.heading_level = atx.level;
+                    container.data = .{ .heading_level = atx.level };
                     try container.literal.appendSlice(self.alloc, atx.content);
                     try self.finalize(container);
-                    self.tip = container.parent orelse self.doc.root;
+                    self.setTip(container.parent orelse self.doc.root);
                     return;
                 }
             }
@@ -272,13 +275,17 @@ pub const BlockParser = struct {
                 (self.line[self.next_nonspace] == '`' or self.line[self.next_nonspace] == '~'))
             {
                 if (parseCodeFenceOpen(self.line[self.next_nonspace..])) |fence| {
-                    const fence_offset = self.indent;
+                    const fence_offset: u16 = @intCast(@min(self.indent, std.math.maxInt(u16)));
                     container = try self.addChild(.code_block);
-                    container.is_fenced = true;
-                    container.fence_char = fence.char;
-                    container.fence_len = fence.len;
-                    container.fence_offset = fence_offset;
-                    container.info = try ent.unescapeString(self.alloc, fence.info);
+                    container.data = .{
+                        .code_block = .{
+                            .is_fenced = true,
+                            .fence_char = fence.char,
+                            .fence_len = @intCast(@min(fence.len, std.math.maxInt(u32))),
+                            .fence_offset = fence_offset,
+                            .info = if (fence.info.len > 0) try ent.unescapeString(self.alloc, fence.info) else "",
+                        },
+                    };
                     self.offset = self.line.len;
                     return;
                 }
@@ -290,7 +297,7 @@ pub const BlockParser = struct {
                     !(container.kind == .paragraph and !self.all_closed);
                 if (matchHtmlBlockStart(self.line[self.next_nonspace..], allow_type7)) |htype| {
                     container = try self.addChild(.html_block);
-                    container.html_block_type = htype;
+                    container.data = .{ .html_block_type = htype };
                     matched_leaf = true;
                     break;
                 }
@@ -301,14 +308,13 @@ pub const BlockParser = struct {
                 (self.line[self.next_nonspace] == '=' or self.line[self.next_nonspace] == '-'))
             {
                 if (matchSetextUnderline(self.line[self.next_nonspace..])) |level| {
-                    // Extract any leading link reference definitions first!
                     try self.extractLinkRefDefs(container);
                     if (container.literal.items.len > 0) {
                         container.kind = .heading;
-                        container.heading_level = level;
+                        container.data = .{ .heading_level = level };
                         self.offset = self.line.len;
                         try self.finalize(container);
-                        self.tip = container.parent orelse self.doc.root;
+                        self.setTip(container.parent orelse self.doc.root);
                         return;
                     }
                 }
@@ -322,7 +328,7 @@ pub const BlockParser = struct {
                     container = try self.addChild(.thematic_break);
                     self.offset = self.line.len;
                     try self.finalize(container);
-                    self.tip = container.parent orelse self.doc.root;
+                    self.setTip(container.parent orelse self.doc.root);
                     return;
                 }
             }
@@ -334,7 +340,6 @@ pub const BlockParser = struct {
                     self.advanceNextNonspace();
                     self.advanceOffset(lm.marker_len, false);
 
-                    // Measure spaces after marker
                     const spaces_start_col = self.column;
                     const spaces_start_off = self.offset;
                     const saved_partial = self.partially_consumed_tab;
@@ -354,32 +359,40 @@ pub const BlockParser = struct {
                         }
                     }
 
-                    // Ensure parent is a matching .list
                     if (container.kind != .list or !listsMatch(container, lm)) {
                         container = try self.addChild(.list);
-                        container.list_type = lm.list_type;
-                        container.list_start = lm.start;
-                        container.list_delim = lm.delim;
-                        container.list_bullet = lm.bullet;
-                        container.list_tight = true;
+                        container.data = .{
+                            .list = .{
+                                .list_type = lm.list_type,
+                                .start = lm.start,
+                                .delim = lm.delim,
+                                .bullet = lm.bullet,
+                                .tight = true,
+                            },
+                        };
                     }
 
                     container = try self.addChild(.item);
-                    container.list_type = lm.list_type;
-                    container.list_start = lm.start;
-                    container.list_delim = lm.delim;
-                    container.list_bullet = lm.bullet;
-                    container.list_marker_offset = lm.marker_offset;
-                    container.list_padding = padding;
+                    container.data = .{
+                        .list = .{
+                            .list_type = lm.list_type,
+                            .start = lm.start,
+                            .delim = lm.delim,
+                            .bullet = lm.bullet,
+                            .marker_offset = @intCast(@min(lm.marker_offset, std.math.maxInt(u16))),
+                            .padding = @intCast(@min(padding, std.math.maxInt(u16))),
+                            .tight = true,
+                        },
+                    };
                     continue;
                 }
             }
 
-            // (h) Indented code block (cannot interrupt paragraph, cannot be blank)
+            // (h) Indented code block
             if (self.indented and self.tip.kind != .paragraph and !self.blank) {
                 self.advanceOffset(4, true);
                 container = try self.addChild(.code_block);
-                container.is_fenced = false;
+                container.data = .{ .code_block = .{ .is_fenced = false } };
                 matched_leaf = true;
                 break;
             }
@@ -389,7 +402,6 @@ pub const BlockParser = struct {
 
         // 3. Add remaining text on the line to tip / container
         if (!self.all_closed and !self.blank and self.tip.kind == .paragraph) {
-            // Lazy paragraph continuation!
             try self.addLine(self.tip);
         } else {
             try self.closeUnmatchedBlocks();
@@ -400,10 +412,9 @@ pub const BlockParser = struct {
 
             const last_line_blank = self.blank and
                 !(container.kind == .block_quote or
-                    (container.kind == .code_block and container.is_fenced) or
+                    (container.kind == .code_block and container.data.code_block.is_fenced) or
                     (container.kind == .item and container.first_child == null));
 
-            // Propagate last_line_blank up through open ancestors
             var anc: ?*ast.Node = container;
             while (anc) |a| {
                 a.last_line_blank = last_line_blank;
@@ -414,9 +425,9 @@ pub const BlockParser = struct {
                 .code_block => try self.addLine(container),
                 .html_block => {
                     try self.addLine(container);
-                    if (matchHtmlBlockEnd(container.html_block_type, self.line[self.offset..])) {
+                    if (matchHtmlBlockEnd(container.data.html_block_type, self.line[self.offset..])) {
                         try self.finalize(container);
-                        self.tip = container.parent orelse self.doc.root;
+                        self.setTip(container.parent orelse self.doc.root);
                     }
                 },
                 .paragraph => {
@@ -434,32 +445,49 @@ pub const BlockParser = struct {
         }
     }
 
-    fn closeUnmatchedBlocks(self: *BlockParser) !void {
+    fn setTip(self: *BlockParser, node: *ast.Node) void {
+        self.tip = node;
+        var d: usize = 0;
+        var cur: ?*ast.Node = node;
+        while (cur) |c| {
+            if (c.parent == null) break;
+            d += 1;
+            cur = c.parent;
+        }
+        self.tip_depth = d;
+    }
+
+    fn closeUnmatchedBlocks(self: *BlockParser) ast.ParseError!void {
         if (!self.all_closed) {
             while (self.oldtip != self.last_matched_container) {
                 const parent = self.oldtip.parent orelse self.doc.root;
                 try self.finalize(self.oldtip);
                 self.oldtip = parent;
             }
-            self.tip = self.last_matched_container;
+            self.setTip(self.last_matched_container);
             self.all_closed = true;
         }
     }
 
-    fn addChild(self: *BlockParser, kind: ast.NodeKind) !*ast.Node {
+    fn addChild(self: *BlockParser, kind: ast.NodeKind) ast.ParseError!*ast.Node {
         try self.closeUnmatchedBlocks();
         while (!canContain(self.tip.kind, kind)) {
             const parent = self.tip.parent orelse self.doc.root;
             try self.finalize(self.tip);
             self.tip = parent;
+            if (self.tip_depth > 0) self.tip_depth -= 1;
+        }
+        if (self.tip_depth + 1 > limits.max_nesting_depth) {
+            return error.DepthLimitExceeded;
         }
         const child = try self.doc.createNode(kind);
         self.tip.appendChild(child);
         self.tip = child;
+        self.tip_depth += 1;
         return child;
     }
 
-    fn addLine(self: *BlockParser, node: *ast.Node) !void {
+    fn addLine(self: *BlockParser, node: *ast.Node) ast.ParseError!void {
         if (self.partially_consumed_tab) {
             self.offset += 1;
             const chars_to_tab = 4 - (self.column % 4);
@@ -471,7 +499,7 @@ pub const BlockParser = struct {
         try node.literal.append(self.alloc, '\n');
     }
 
-    fn finalize(self: *BlockParser, block: *ast.Node) !void {
+    fn finalize(self: *BlockParser, block: *ast.Node) ast.ParseError!void {
         if (!block.open) return;
         block.open = false;
 
@@ -483,8 +511,7 @@ pub const BlockParser = struct {
                 }
             },
             .code_block => {
-                if (!block.is_fenced) {
-                    // Strip trailing blank lines from indented code blocks
+                if (!block.data.code_block.is_fenced) {
                     var end = block.literal.items.len;
                     while (end > 0) {
                         var line_start = end;
@@ -501,21 +528,20 @@ pub const BlockParser = struct {
                 }
             },
             .list => {
-                // Determine tight vs loose per CommonMark §5.3
                 var item = block.first_child;
                 while (item) |it| : (item = it.next) {
                     if (endsWithBlankLine(it) and it.next != null) {
-                        block.list_tight = false;
+                        block.data.list.tight = false;
                         break;
                     }
                     var sub = it.first_child;
                     while (sub) |s| : (sub = s.next) {
                         if (endsWithBlankLine(s) and (it.next != null or s.next != null)) {
-                            block.list_tight = false;
+                            block.data.list.tight = false;
                             break;
                         }
                     }
-                    if (!block.list_tight) break;
+                    if (!block.data.list.tight) break;
                 }
             },
             else => {},
@@ -537,23 +563,26 @@ pub const BlockParser = struct {
         return false;
     }
 
-    /// Extracts zero or more CommonMark §4.7 link reference definitions from the start of a paragraph.
-    fn extractLinkRefDefs(self: *BlockParser, para: *ast.Node) !void {
+    /// Extracts zero or more CommonMark §4.7 link reference definitions in-place (zero dead arena bytes).
+    fn extractLinkRefDefs(self: *BlockParser, para: *ast.Node) ast.ParseError!void {
         var text = para.literal.items;
+        var consumed_total: usize = 0;
         while (text.len > 0 and text[0] == '[') {
             const consumed = try self.parseLinkRefDef(text);
             if (consumed == 0) break;
             text = text[consumed..];
+            consumed_total += consumed;
         }
-        if (text.len != para.literal.items.len) {
-            const remaining = try self.alloc.dupe(u8, text);
-            para.literal.items.len = 0;
-            try para.literal.appendSlice(self.alloc, remaining);
+        if (consumed_total > 0) {
+            const rem_len = para.literal.items.len - consumed_total;
+            if (rem_len > 0) {
+                std.mem.copyForwards(u8, para.literal.items[0..rem_len], para.literal.items[consumed_total..]);
+            }
+            para.literal.items.len = rem_len;
         }
     }
 
-    fn parseLinkRefDef(self: *BlockParser, s: []const u8) !usize {
-        // [label]: destination (optional title) EOL
+    fn parseLinkRefDef(self: *BlockParser, s: []const u8) ast.ParseError!usize {
         if (s.len < 4 or s[0] != '[') return 0;
         var i: usize = 1;
         var label_len: usize = 0;
@@ -573,27 +602,23 @@ pub const BlockParser = struct {
         }
         if (!has_nonspace or label_len > 999 or i >= s.len or s[i] != ']') return 0;
         const raw_label = s[1..i];
-        i += 1; // consume ']'
+        i += 1;
         if (i >= s.len or s[i] != ':') return 0;
-        i += 1; // consume ':'
+        i += 1;
 
-        // Optional spaces/tabs and up to one newline
         i = skipSpacesAndOneNewline(s, i);
         if (i >= s.len) return 0;
 
-        // Parse destination
         const dest_res = parseLinkDestination(s, i) orelse return 0;
         i = dest_res.next;
         const before_title = i;
 
-        // Optional title (must be separated by whitespace/newline and followed by spaces + EOL)
         var title_raw: []const u8 = "";
         const after_ws = skipSpacesAndOneNewline(s, i);
         const had_sep = after_ws > i;
         var parsed_title = false;
         if (had_sep and after_ws < s.len) {
             if (parseLinkTitle(s, after_ws)) |t_res| {
-                // Must reach EOL after title
                 var k = t_res.next;
                 while (k < s.len and (s[k] == ' ' or s[k] == '\t')) : (k += 1) {}
                 if (k >= s.len or s[k] == '\n') {
@@ -605,20 +630,20 @@ pub const BlockParser = struct {
         }
 
         if (!parsed_title) {
-            // Rewind to before_title and verify EOL on the destination line
             var k = before_title;
             while (k < s.len and (s[k] == ' ' or s[k] == '\t')) : (k += 1) {}
             if (k < s.len and s[k] != '\n') return 0;
             i = if (k < s.len and s[k] == '\n') k + 1 else k;
         }
 
-        const norm_label = try ent.normalizeLabel(self.alloc, raw_label);
+        const norm_label = try ent.normalizeLabel(self.scratch, raw_label);
         if (norm_label.len == 0) return 0;
 
         if (!self.doc.refmap.contains(norm_label)) {
+            const key_owned = try self.alloc.dupe(u8, norm_label);
             const url = try ent.unescapeString(self.alloc, dest_res.slice);
-            const title = try ent.unescapeString(self.alloc, title_raw);
-            try self.doc.refmap.put(self.alloc, norm_label, .{ .url = url, .title = title });
+            const title = if (title_raw.len > 0) try ent.unescapeString(self.alloc, title_raw) else "";
+            try self.doc.refmap.put(self.alloc, key_owned, .{ .url = url, .title = title });
         }
         return i;
     }
@@ -636,7 +661,6 @@ pub const BlockParser = struct {
         const s = self.line[self.next_nonspace..];
         if (s.len == 0) return null;
 
-        // Bullet list marker: '-', '+', '*'
         if (s[0] == '-' or s[0] == '+' or s[0] == '*') {
             if (s.len > 1 and s[1] != ' ' and s[1] != '\t') return null;
             if (in_para and isRestBlank(s[1..])) return null;
@@ -648,7 +672,6 @@ pub const BlockParser = struct {
             };
         }
 
-        // Ordered list marker: 1..9 digits followed by '.' or ')'
         if (std.ascii.isDigit(s[0])) {
             var k: usize = 0;
             while (k < s.len and k < 9 and std.ascii.isDigit(s[k])) : (k += 1) {}
@@ -674,10 +697,10 @@ pub const BlockParser = struct {
     }
 
     fn listsMatch(list: *const ast.Node, lm: ListMarker) bool {
-        if (list.list_type != lm.list_type) return false;
+        if (list.data.list.list_type != lm.list_type) return false;
         return switch (lm.list_type) {
-            .bullet => list.list_bullet == lm.bullet,
-            .ordered => list.list_delim == lm.delim,
+            .bullet => list.data.list.bullet == lm.bullet,
+            .ordered => list.data.list.delim == lm.delim,
         };
     }
 };
@@ -710,7 +733,6 @@ fn parseAtxHeading(s: []const u8) ?AtxHeading {
     var end = s.len;
     while (end > start and (s[end - 1] == ' ' or s[end - 1] == '\t')) : (end -= 1) {}
 
-    // Optional closing sequence of `#` preceded by space/tab (or whole remaining line)
     var h = end;
     while (h > start and s[h - 1] == '#') : (h -= 1) {}
     if (h < end) {
@@ -761,6 +783,7 @@ fn matchThematicBreak(s: []const u8) bool {
     return count >= 3;
 }
 
+/// Strictly sorted alphabetically for O(log N) binary search.
 const html_type6_tags = [_][]const u8{
     "address", "article",  "aside",   "base",     "basefont", "blockquote", "body",
     "caption", "center",   "col",     "colgroup", "dd",       "details",    "dialog",
@@ -773,27 +796,46 @@ const html_type6_tags = [_][]const u8{
     "th",      "thead",    "title",   "tr",       "track",    "ul",
 };
 
-fn startsWithTagAsciiCI(s: []const u8, tag: []const u8) bool {
-    if (s.len < tag.len) return false;
-    if (!std.ascii.eqlIgnoreCase(s[0..tag.len], tag)) return false;
-    if (s.len == tag.len) return true;
-    const next = s[tag.len];
-    return next == ' ' or next == '\t' or next == '>' or (next == '/' and tag.len + 1 < s.len and s[tag.len + 1] == '>');
+fn isHtmlType6Tag(s: []const u8) bool {
+    var lower_buf: [16]u8 = undefined;
+    var n: usize = 0;
+    while (n < s.len) : (n += 1) {
+        const c = s[n];
+        if (std.ascii.isAlphanumeric(c)) {
+            if (n >= lower_buf.len) return false;
+            lower_buf[n] = std.ascii.toLower(c);
+        } else break;
+    }
+    if (n == 0) return false;
+    // Must be followed by EOL, space, tab, `>`, or `/>`
+    if (n < s.len) {
+        const next = s[n];
+        const valid_term = next == ' ' or next == '\t' or next == '>' or
+            (next == '/' and n + 1 < s.len and s[n + 1] == '>');
+        if (!valid_term) return false;
+    }
+    const key = lower_buf[0..n];
+    var lo: usize = 0;
+    var hi: usize = html_type6_tags.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        switch (std.mem.order(u8, key, html_type6_tags[mid])) {
+            .eq => return true,
+            .lt => hi = mid,
+            .gt => lo = mid + 1,
+        }
+    }
+    return false;
 }
 
 fn matchHtmlBlockStart(s: []const u8, allow_type7: bool) ?u8 {
     if (s.len < 2 or s[0] != '<') return null;
 
-    // Type 2: <!--
     if (std.mem.startsWith(u8, s, "<!--")) return 2;
-    // Type 3: <?
     if (std.mem.startsWith(u8, s, "<?")) return 3;
-    // Type 5: <![CDATA[
     if (std.mem.startsWith(u8, s, "<![CDATA[")) return 5;
-    // Type 4: <! + ASCII letter
     if (s.len >= 3 and s[1] == '!' and std.ascii.isAlphabetic(s[2])) return 4;
 
-    // Type 1: <pre, <script, <style, <textarea (followed by space, tab, >, or EOL)
     for ([_][]const u8{ "pre", "script", "style", "textarea" }) |t1| {
         if (s.len >= 1 + t1.len and std.ascii.eqlIgnoreCase(s[1 .. 1 + t1.len], t1)) {
             if (s.len == 1 + t1.len or s[1 + t1.len] == ' ' or s[1 + t1.len] == '\t' or s[1 + t1.len] == '>') {
@@ -802,13 +844,9 @@ fn matchHtmlBlockStart(s: []const u8, allow_type7: bool) ?u8 {
         }
     }
 
-    // Type 6: < or </ + known block tag name
     const tag_start: usize = if (s[1] == '/') 2 else 1;
-    for (html_type6_tags) |t6| {
-        if (startsWithTagAsciiCI(s[tag_start..], t6)) return 6;
-    }
+    if (isHtmlType6Tag(s[tag_start..])) return 6;
 
-    // Type 7: complete open or close tag on a line by itself
     if (allow_type7) {
         if (matchCompleteHtmlTagLine(s)) return 7;
     }
@@ -836,18 +874,15 @@ fn containsCI(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
-/// Checks if `s` is a complete open tag or closing tag followed only by spaces/tabs (HTML block type 7).
 fn matchCompleteHtmlTagLine(s: []const u8) bool {
     const end = matchRawHtmlTag(s) orelse return false;
     return isRestBlank(s[end..]);
 }
 
-/// Matches a CommonMark open tag or closing tag at `s[0] == '<'`, returning end index.
 pub fn matchRawHtmlTag(s: []const u8) ?usize {
     if (s.len < 3 or s[0] != '<') return null;
     var i: usize = 1;
     if (s[i] == '/') {
-        // Closing tag: </tagname ws*>
         i += 1;
         if (i >= s.len or !std.ascii.isAlphabetic(s[i])) return null;
         i += 1;
@@ -857,7 +892,6 @@ pub fn matchRawHtmlTag(s: []const u8) ?usize {
         return i + 1;
     }
 
-    // Open tag: <tagname (ws+ attr)* ws* /?>
     if (!std.ascii.isAlphabetic(s[i])) return null;
     i += 1;
     while (i < s.len and (std.ascii.isAlphanumeric(s[i]) or s[i] == '-')) : (i += 1) {}
@@ -868,14 +902,12 @@ pub fn matchRawHtmlTag(s: []const u8) ?usize {
         if (i >= s.len) return null;
         if (s[i] == '>') return i + 1;
         if (s[i] == '/' and i + 1 < s.len and s[i + 1] == '>') return i + 2;
-        if (i == ws_start) return null; // attribute must follow whitespace
+        if (i == ws_start) return null;
 
-        // Attribute name: [A-Za-z_:][A-Za-z0-9_.:-]*
         if (!(std.ascii.isAlphabetic(s[i]) or s[i] == '_' or s[i] == ':')) return null;
         i += 1;
         while (i < s.len and (std.ascii.isAlphanumeric(s[i]) or s[i] == '_' or s[i] == '.' or s[i] == ':' or s[i] == '-')) : (i += 1) {}
 
-        // Optional `ws* = ws* value`
         const after_name = i;
         while (i < s.len and (s[i] == ' ' or s[i] == '\t' or s[i] == '\n')) : (i += 1) {}
         if (i < s.len and s[i] == '=') {
@@ -914,7 +946,6 @@ pub fn skipSpacesAndOneNewline(s: []const u8, start: usize) usize {
 
 pub const SliceResult = struct { slice: []const u8, next: usize };
 
-/// Parses a CommonMark link destination (`<...>` or balanced-paren unquoted URL).
 pub fn parseLinkDestination(s: []const u8, start: usize) ?SliceResult {
     if (start >= s.len) return null;
     if (s[start] == '<') {
@@ -953,7 +984,6 @@ pub fn parseLinkDestination(s: []const u8, start: usize) ?SliceResult {
     return .{ .slice = s[start..i], .next = i };
 }
 
-/// Parses a CommonMark link title (`"..."`, `'...'`, or `(...)`).
 pub fn parseLinkTitle(s: []const u8, start: usize) ?SliceResult {
     if (start >= s.len) return null;
     const open = s[start];
@@ -971,7 +1001,6 @@ pub fn parseLinkTitle(s: []const u8, start: usize) ?SliceResult {
         }
         if (s[i] == close) return .{ .slice = s[start + 1 .. i], .next = i + 1 };
         if (open == '(' and s[i] == '(') return null;
-        // Blank line not allowed in title
         if (s[i] == '\n') {
             var k = i + 1;
             while (k < s.len and (s[k] == ' ' or s[k] == '\t')) : (k += 1) {}

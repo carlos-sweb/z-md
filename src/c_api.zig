@@ -1,11 +1,11 @@
-//! Zero-libc C-ABI v1 for libzmd.
+//! Zero-libc C-ABI v1 for libzmd (hardened FFI boundary).
 const std = @import("std");
 const zmd = @import("root.zig");
 
 const alloc = std.heap.smp_allocator;
 
 pub const ZMdStr = extern struct {
-    ptr: [*]const u8,
+    ptr: ?[*]const u8,
     len: usize,
 };
 
@@ -24,17 +24,20 @@ pub export fn zmd_version() callconv(.c) [*:0]const u8 {
 }
 
 pub export fn zmd_to_html(input: ?[*]const u8, input_len: usize, safe_mode: bool) callconv(.c) ZMdStr {
+    if (input == null and input_len > 0) return empty_str;
     const slice: []const u8 = if (input) |p| p[0..input_len] else "";
     const html = zmd.toHtml(alloc, slice, .{ .safe = safe_mode }) catch return empty_str;
     return if (html.len == 0) empty_str else .{ .ptr = html.ptr, .len = html.len };
 }
 
 pub export fn zmd_string_free(s: ZMdStr) callconv(.c) void {
+    const p = s.ptr orelse return;
     if (s.len == 0) return;
-    alloc.free(s.ptr[0..s.len]);
+    alloc.free(p[0..s.len]);
 }
 
 pub export fn zmd_parse(input: ?[*]const u8, input_len: usize) callconv(.c) ?*zmd.Document {
+    if (input == null and input_len > 0) return null;
     const slice: []const u8 = if (input) |p| p[0..input_len] else "";
     const doc_ptr = alloc.create(zmd.Document) catch return null;
     doc_ptr.* = zmd.parse(alloc, slice) catch {
@@ -83,35 +86,53 @@ pub export fn zmd_node_literal(node: ?*const zmd.Node) callconv(.c) ZMdStr {
 
 pub export fn zmd_node_url(node: ?*const zmd.Node) callconv(.c) ZMdStr {
     const n = node orelse return empty_str;
-    return toStr(n.url);
+    return switch (n.kind) {
+        .link, .image => toStr(n.data.link.url),
+        else => empty_str,
+    };
 }
 
 pub export fn zmd_node_title(node: ?*const zmd.Node) callconv(.c) ZMdStr {
     const n = node orelse return empty_str;
-    return toStr(n.title);
+    return switch (n.kind) {
+        .link, .image => toStr(n.data.link.title),
+        else => empty_str,
+    };
 }
 
 pub export fn zmd_node_info(node: ?*const zmd.Node) callconv(.c) ZMdStr {
     const n = node orelse return empty_str;
-    return toStr(n.info);
+    return switch (n.kind) {
+        .code_block => toStr(n.data.code_block.info),
+        else => empty_str,
+    };
 }
 
 pub export fn zmd_node_heading_level(node: ?*const zmd.Node) callconv(.c) u8 {
     const n = node orelse return 0;
-    return n.heading_level;
+    return if (n.kind == .heading) n.data.heading_level else 0;
 }
 
 pub export fn zmd_node_list_ordered(node: ?*const zmd.Node) callconv(.c) bool {
     const n = node orelse return false;
-    return n.list_type == .ordered;
+    return switch (n.kind) {
+        .list, .item => n.data.list.list_type == .ordered,
+        else => false,
+    };
 }
 
 pub export fn zmd_node_list_tight(node: ?*const zmd.Node) callconv(.c) bool {
     const n = node orelse return false;
-    return n.list_tight;
+    return switch (n.kind) {
+        .list, .item => n.data.list.tight,
+        else => false,
+    };
 }
 
 pub export fn zmd_node_list_start(node: ?*const zmd.Node) callconv(.c) u32 {
     const n = node orelse return 1;
-    return n.list_start;
+    return switch (n.kind) {
+        .list, .item => n.data.list.start,
+        else => 1,
+    };
 }

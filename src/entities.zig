@@ -4,44 +4,22 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const entities_table = @import("entities_table.zig");
 
+/// Branchless comptime lookup table for CommonMark §2.4 ASCII punctuation characters.
+pub const ASCII_PUNCT_TABLE: [128]bool = blk: {
+    var tbl: [128]bool = @splat(false);
+    for ([_]u8{
+        '!', '"', '#', '$', '%', '&', '\'', '(', ')',  '*', '+', ',', '-', '.', '/',
+        ':', ';', '<', '=', '>', '?', '@',  '[', '\\', ']', '^', '_', '`', '{', '|',
+        '}', '~',
+    }) |ch| {
+        tbl[ch] = true;
+    }
+    break :blk tbl;
+};
+
 /// CommonMark §2.4 ASCII punctuation characters (escapable with `\`).
 pub inline fn isAsciiPunct(c: u8) bool {
-    return switch (c) {
-        '!',
-        '"',
-        '#',
-        '$',
-        '%',
-        '&',
-        '\'',
-        '(',
-        ')',
-        '*',
-        '+',
-        ',',
-        '-',
-        '.',
-        '/',
-        ':',
-        ';',
-        '<',
-        '=',
-        '>',
-        '?',
-        '@',
-        '[',
-        '\\',
-        ']',
-        '^',
-        '_',
-        '`',
-        '{',
-        '|',
-        '}',
-        '~',
-        => true,
-        else => false,
-    };
+    return c < 0x80 and ASCII_PUNCT_TABLE[c];
 }
 
 /// CommonMark §2.2 Unicode whitespace character.
@@ -206,27 +184,35 @@ fn encodeNumericCp(val: u32, consumed: usize) EntityResult {
 /// Unescapes CommonMark backslash escapes and HTML5 entities in a string
 /// (used for link destinations, link titles, and fenced code info strings).
 pub fn unescapeString(alloc: Allocator, s: []const u8) ![]u8 {
+    if (std.mem.indexOfAny(u8, s, "\\&") == null) {
+        return try alloc.dupe(u8, s);
+    }
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(alloc);
+    try out.ensureTotalCapacity(alloc, s.len);
 
     var i: usize = 0;
+    var chunk_start: usize = 0;
     while (i < s.len) {
         if (s[i] == '\\' and i + 1 < s.len and isAsciiPunct(s[i + 1])) {
+            if (i > chunk_start) try out.appendSlice(alloc, s[chunk_start..i]);
             try out.append(alloc, s[i + 1]);
             i += 2;
+            chunk_start = i;
         } else if (s[i] == '&') {
             if (decodeEntity(s[i..])) |ent| {
+                if (i > chunk_start) try out.appendSlice(alloc, s[chunk_start..i]);
                 try out.appendSlice(alloc, ent.slice());
                 i += ent.consumed;
+                chunk_start = i;
             } else {
-                try out.append(alloc, '&');
                 i += 1;
             }
         } else {
-            try out.append(alloc, s[i]);
             i += 1;
         }
     }
+    if (s.len > chunk_start) try out.appendSlice(alloc, s[chunk_start..]);
     return try out.toOwnedSlice(alloc);
 }
 

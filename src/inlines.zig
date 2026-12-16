@@ -6,6 +6,13 @@ const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const blocks = @import("blocks.zig");
 const ent = @import("entities.zig");
+const limits = @import("limits.zig");
+
+const INLINE_SPECIAL_TABLE: [128]bool = blk: {
+    var t: [128]bool = @splat(false);
+    for ("\n\\`*_[]!<&") |c| t[c] = true;
+    break :blk t;
+};
 
 const Delimiter = struct {
     cc: u8, // '*' or '_'
@@ -28,16 +35,18 @@ const Bracket = struct {
     bracket_after: bool = false,
 };
 
-pub fn processInlines(doc: *ast.Document) !void {
-    try walkBlocks(doc, doc.root);
+pub fn processInlines(doc: *ast.Document, scratch: Allocator) ast.ParseError!void {
+    try walkBlocks(doc, scratch, doc.root, 0);
 }
 
-fn walkBlocks(doc: *ast.Document, node: *ast.Node) !void {
+fn walkBlocks(doc: *ast.Document, scratch: Allocator, node: *ast.Node, depth: usize) ast.ParseError!void {
+    if (depth > limits.max_nesting_depth) return error.DepthLimitExceeded;
     if (node.kind == .paragraph or node.kind == .heading) {
         const trimmed = trimInlineBlock(node.literal.items);
         var ip = InlineParser{
             .doc = doc,
             .alloc = doc.allocator(),
+            .scratch = scratch,
             .parent = node,
             .subject = trimmed,
             .pos = 0,
@@ -47,7 +56,7 @@ fn walkBlocks(doc: *ast.Document, node: *ast.Node) !void {
     }
     var child = node.first_child;
     while (child) |c| : (child = c.next) {
-        try walkBlocks(doc, c);
+        try walkBlocks(doc, scratch, c, depth + 1);
     }
 }
 
@@ -62,11 +71,19 @@ fn trimInlineBlock(s: []const u8) []const u8 {
 const InlineParser = struct {
     doc: *ast.Document,
     alloc: Allocator,
+    scratch: Allocator,
     parent: *ast.Node,
     subject: []const u8,
     pos: usize,
     delimiters: ?*Delimiter = null,
     brackets: ?*Bracket = null,
+    failed_backticks: [64]bool = @splat(false),
+    failed_backticks_large: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    no_gt_ahead: bool = false,
+    no_html_comment_end: bool = false,
+    no_html_pi_end: bool = false,
+    no_html_cdata_end: bool = false,
+    no_html_decl_end: bool = false,
 
     fn appendText(self: *InlineParser, s: []const u8) !*ast.Node {
         const n = try self.doc.createNode(.text);
@@ -103,7 +120,7 @@ const InlineParser = struct {
                 else => try self.handleString(),
             }
         }
-        self.processEmphasis(null);
+        try self.processEmphasis(null);
     }
 
     fn handleNewline(self: *InlineParser) !void {
@@ -154,41 +171,52 @@ const InlineParser = struct {
         const ticks = self.pos - start;
         const after_open = self.pos;
 
-        // Find matching run of EXACTLY `ticks` backticks
-        var i = after_open;
-        while (i < self.subject.len) {
-            if (self.subject[i] == '`') {
-                const run_start = i;
-                while (i < self.subject.len and self.subject[i] == '`') : (i += 1) {}
-                if (i - run_start == ticks) {
-                    const raw = self.subject[after_open..run_start];
-                    // Convert newlines to spaces
-                    const buf = try self.alloc.dupe(u8, raw);
-                    for (buf) |*b| {
-                        if (b.* == '\n') b.* = ' ';
-                    }
-                    // Strip one leading and one trailing space if starts & ends with space and not all spaces
-                    var content: []const u8 = buf;
-                    if (content.len >= 2 and content[0] == ' ' and content[content.len - 1] == ' ') {
-                        var all_spaces = true;
-                        for (content) |b| {
-                            if (b != ' ') {
-                                all_spaces = false;
-                                break;
+        // O(1) short-circuit if a previous scan to EOF proved no closing run of length `ticks` exists
+        const already_failed = if (ticks < self.failed_backticks.len)
+            self.failed_backticks[ticks]
+        else
+            self.failed_backticks_large.contains(ticks);
+
+        if (!already_failed) {
+            // Find matching run of EXACTLY `ticks` backticks
+            var i = after_open;
+            while (i < self.subject.len) {
+                if (self.subject[i] == '`') {
+                    const run_start = i;
+                    while (i < self.subject.len and self.subject[i] == '`') : (i += 1) {}
+                    if (i - run_start == ticks) {
+                        var raw = self.subject[after_open..run_start];
+                        // Strip one leading and one trailing space/newline if both ends are space/newline and not all spaces/newlines
+                        if (raw.len >= 2 and (raw[0] == ' ' or raw[0] == '\n') and (raw[raw.len - 1] == ' ' or raw[raw.len - 1] == '\n')) {
+                            var all_spaces = true;
+                            for (raw) |b| {
+                                if (b != ' ' and b != '\n') {
+                                    all_spaces = false;
+                                    break;
+                                }
+                            }
+                            if (!all_spaces) {
+                                raw = raw[1 .. raw.len - 1];
                             }
                         }
-                        if (!all_spaces) {
-                            content = content[1 .. content.len - 1];
+                        const node = try self.doc.createNode(.code);
+                        try node.literal.ensureTotalCapacityPrecise(self.alloc, raw.len);
+                        node.literal.items.len = raw.len;
+                        for (raw, 0..) |b, idx| {
+                            node.literal.items[idx] = if (b == '\n') ' ' else b;
                         }
+                        self.parent.appendChild(node);
+                        self.pos = i;
+                        return;
                     }
-                    const node = try self.doc.createNode(.code);
-                    try node.literal.appendSlice(self.alloc, content);
-                    self.parent.appendChild(node);
-                    self.pos = i;
-                    return;
+                } else {
+                    i += 1;
                 }
+            }
+            if (ticks < self.failed_backticks.len) {
+                self.failed_backticks[ticks] = true;
             } else {
-                i += 1;
+                try self.failed_backticks_large.put(self.scratch, ticks, {});
             }
         }
 
@@ -202,8 +230,18 @@ const InlineParser = struct {
         while (self.pos < self.subject.len and self.subject[self.pos] == cc) : (self.pos += 1) {}
         const num = self.pos - start;
 
-        const before_cp: u21 = if (start == 0) '\n' else ent.decodeUtf8Before(self.subject, start);
-        const after_cp: u21 = if (self.pos >= self.subject.len) '\n' else ent.decodeUtf8At(self.subject, self.pos).cp;
+        const before_cp: u21 = if (start == 0)
+            '\n'
+        else if (self.subject[start - 1] < 0x80)
+            self.subject[start - 1]
+        else
+            ent.decodeUtf8Before(self.subject, start);
+        const after_cp: u21 = if (self.pos >= self.subject.len)
+            '\n'
+        else if (self.subject[self.pos] < 0x80)
+            self.subject[self.pos]
+        else
+            ent.decodeUtf8At(self.subject, self.pos).cp;
 
         const before_ws = ent.isUnicodeWhitespace(before_cp);
         const before_punct = ent.isUnicodePunct(before_cp);
@@ -224,7 +262,7 @@ const InlineParser = struct {
 
         const node = try self.appendText(self.subject[start..self.pos]);
         if (can_open or can_close) {
-            const d = try self.alloc.create(Delimiter);
+            const d = try self.scratch.create(Delimiter);
             d.* = .{
                 .cc = cc,
                 .numdelims = num,
@@ -245,7 +283,7 @@ const InlineParser = struct {
         self.pos += if (is_image) @as(usize, 2) else @as(usize, 1);
 
         if (self.brackets) |b| b.bracket_after = true;
-        const br = try self.alloc.create(Bracket);
+        const br = try self.scratch.create(Bracket);
         br.* = .{
             .node = node,
             .prev = self.brackets,
@@ -336,7 +374,7 @@ const InlineParser = struct {
             }
 
             if (ref_label_raw) |raw_lbl| {
-                const norm = try ent.normalizeLabel(self.alloc, raw_lbl);
+                const norm = try ent.normalizeLabel(self.scratch, raw_lbl);
                 if (norm.len > 0) {
                     if (self.doc.refmap.get(norm)) |ref| {
                         url = ref.url;
@@ -357,8 +395,7 @@ const InlineParser = struct {
 
         // Construct link or image node and move all nodes after `opener.node` inside it
         const link_node = try self.doc.createNode(if (opener.image) .image else .link);
-        link_node.url = url;
-        link_node.title = title;
+        link_node.data = .{ .link = .{ .url = url, .title = title } };
 
         var cur = opener.node.next;
         while (cur) |c| {
@@ -369,7 +406,7 @@ const InlineParser = struct {
         self.parent.appendChild(link_node);
 
         // Process emphasis inside the link/image
-        self.processEmphasis(opener.prev_delim);
+        try self.processEmphasis(opener.prev_delim);
         opener.node.unlink();
         self.brackets = opener.prev;
 
@@ -382,7 +419,7 @@ const InlineParser = struct {
         }
     }
 
-    fn processEmphasis(self: *InlineParser, stack_bottom: ?*Delimiter) void {
+    fn processEmphasis(self: *InlineParser, stack_bottom: ?*Delimiter) ast.ParseError!void {
         var openers_bottom: [6]?*Delimiter = @splat(stack_bottom);
 
         // Find first closer above stack_bottom
@@ -436,7 +473,7 @@ const InlineParser = struct {
             op.node.literal.items.len -= use_delims;
             cl.node.literal.items.len -= use_delims;
 
-            const emph = self.doc.createNode(if (use_delims == 2) .strong else .emph) catch return;
+            const emph = try self.doc.createNode(if (use_delims == 2) .strong else .emph);
             var tmp = op.node.next;
             while (tmp != null and tmp != cl.node) {
                 const next = tmp.?.next;
@@ -481,16 +518,20 @@ const InlineParser = struct {
     }
 
     fn handleAutolink(self: *InlineParser) !bool {
+        if (self.no_gt_ahead) return false;
         const s = self.subject[self.pos..];
         if (s.len < 4 or s[0] != '<') return false;
-        const close = std.mem.indexOfScalarPos(u8, s, 1, '>') orelse return false;
+        const close = std.mem.indexOfScalarPos(u8, s, 1, '>') orelse {
+            self.no_gt_ahead = true;
+            return false;
+        };
         const inner = s[1..close];
         if (inner.len == 0) return false;
 
         // URI autolink: scheme (2..32 chars) + ':' + non-space/non-<>/non-control
         if (matchUriAutolink(inner)) {
             const link = try self.doc.createNode(.link);
-            link.url = try self.alloc.dupe(u8, inner);
+            link.data = .{ .link = .{ .url = try self.alloc.dupe(u8, inner), .title = "" } };
             const txt = try self.doc.createNode(.text);
             try txt.literal.appendSlice(self.alloc, inner);
             link.appendChild(txt);
@@ -502,7 +543,7 @@ const InlineParser = struct {
         // Email autolink
         if (matchEmailAutolink(inner)) {
             const link = try self.doc.createNode(.link);
-            link.url = try std.fmt.allocPrint(self.alloc, "mailto:{s}", .{inner});
+            link.data = .{ .link = .{ .url = try std.fmt.allocPrint(self.alloc, "mailto:{s}", .{inner}), .title = "" } };
             const txt = try self.doc.createNode(.text);
             try txt.literal.appendSlice(self.alloc, inner);
             link.appendChild(txt);
@@ -515,13 +556,66 @@ const InlineParser = struct {
     }
 
     fn handleHtmlInline(self: *InlineParser) !bool {
+        if (self.no_gt_ahead) return false;
         const s = self.subject[self.pos..];
-        const end = matchRawHtmlInline(s) orelse return false;
+        const end = self.matchRawHtmlInline(s) orelse return false;
         const node = try self.doc.createNode(.html_inline);
         try node.literal.appendSlice(self.alloc, s[0..end]);
         self.parent.appendChild(node);
         self.pos += end;
         return true;
+    }
+
+    fn matchRawHtmlInline(self: *InlineParser, s: []const u8) ?usize {
+        if (s.len < 3 or s[0] != '<') return null;
+
+        // HTML comment per CommonMark 0.31.2 (§6.6): `<!-->`, `<!--->`, or `<!-- ... -->`
+        if (std.mem.startsWith(u8, s, "<!--")) {
+            if (s.len >= 5 and s[4] == '>') return 5;
+            if (s.len >= 6 and s[4] == '-' and s[5] == '>') return 6;
+            if (self.no_html_comment_end) return null;
+            const end = std.mem.indexOfPos(u8, s, 4, "-->") orelse {
+                self.no_html_comment_end = true;
+                return null;
+            };
+            return end + 3;
+        }
+
+        // Processing instruction: <? ... ?>
+        if (std.mem.startsWith(u8, s, "<?")) {
+            if (self.no_html_pi_end) return null;
+            const end = std.mem.indexOfPos(u8, s, 2, "?>") orelse {
+                self.no_html_pi_end = true;
+                return null;
+            };
+            return end + 2;
+        }
+
+        // CDATA: <![CDATA[ ... ]]>
+        if (std.mem.startsWith(u8, s, "<![CDATA[")) {
+            if (self.no_html_cdata_end) return null;
+            const end = std.mem.indexOfPos(u8, s, 9, "]]>") orelse {
+                self.no_html_cdata_end = true;
+                return null;
+            };
+            return end + 3;
+        }
+
+        // Declaration: <! + ASCII letter + ... >
+        if (s.len >= 4 and s[1] == '!' and std.ascii.isAlphabetic(s[2])) {
+            var i: usize = 3;
+            while (i < s.len and std.ascii.isAlphabetic(s[i])) : (i += 1) {}
+            if (i >= s.len or (s[i] != ' ' and s[i] != '\t' and s[i] != '\n')) return null;
+            if (self.no_html_decl_end) return null;
+            const end = std.mem.indexOfScalarPos(u8, s, i + 1, '>') orelse {
+                self.no_html_decl_end = true;
+                self.no_gt_ahead = true;
+                return null;
+            };
+            return end + 1;
+        }
+
+        return blocks.matchRawHtmlTag(s);
     }
 
     fn handleEntity(self: *InlineParser) !void {
@@ -538,10 +632,9 @@ const InlineParser = struct {
         const start = self.pos;
         self.pos += 1;
         while (self.pos < self.subject.len) {
-            switch (self.subject[self.pos]) {
-                '\n', '\\', '`', '*', '_', '[', '!', ']', '<', '&' => break,
-                else => self.pos += 1,
-            }
+            const c = self.subject[self.pos];
+            if (c < 128 and INLINE_SPECIAL_TABLE[c]) break;
+            self.pos += 1;
         }
         _ = try self.appendText(self.subject[start..self.pos]);
     }
@@ -606,39 +699,4 @@ fn matchEmailAutolink(s: []const u8) bool {
         labels += 1;
     }
     return labels >= 1;
-}
-
-fn matchRawHtmlInline(s: []const u8) ?usize {
-    if (s.len < 3 or s[0] != '<') return null;
-
-    // HTML comment per CommonMark 0.31.2 (§6.6): `<!-->`, `<!--->`, or `<!-- ... -->`
-    if (std.mem.startsWith(u8, s, "<!--")) {
-        if (s.len >= 5 and s[4] == '>') return 5;
-        if (s.len >= 6 and s[4] == '-' and s[5] == '>') return 6;
-        const end = std.mem.indexOfPos(u8, s, 4, "-->") orelse return null;
-        return end + 3;
-    }
-
-    // Processing instruction: <? ... ?>
-    if (std.mem.startsWith(u8, s, "<?")) {
-        const end = std.mem.indexOfPos(u8, s, 2, "?>") orelse return null;
-        return end + 2;
-    }
-
-    // CDATA: <![CDATA[ ... ]]>
-    if (std.mem.startsWith(u8, s, "<![CDATA[")) {
-        const end = std.mem.indexOfPos(u8, s, 9, "]]>") orelse return null;
-        return end + 3;
-    }
-
-    // Declaration: <! + ASCII letter + ... >
-    if (s.len >= 4 and s[1] == '!' and std.ascii.isAlphabetic(s[2])) {
-        var i: usize = 3;
-        while (i < s.len and std.ascii.isAlphabetic(s[i])) : (i += 1) {}
-        if (i >= s.len or (s[i] != ' ' and s[i] != '\t' and s[i] != '\n')) return null;
-        const end = std.mem.indexOfScalarPos(u8, s, i + 1, '>') orelse return null;
-        return end + 1;
-    }
-
-    return blocks.matchRawHtmlTag(s);
 }
