@@ -37,20 +37,56 @@ int main(void) {
     zmd_string_free(doc_html);
     zmd_free(doc);
 
-    /* FFI boundary hardening: NULL vs empty distinction & ZMD_NODE_INVALID */
+    /* FFI boundary hardening: NULL vs empty distinction, ZMD_NODE_INVALID, and diagnostics */
     CHECK(zmd_node_kind(NULL) == ZMD_NODE_INVALID);
     CHECK(zmd_parse(NULL, 10) == NULL);
+    CHECK(zmd_last_error_code() == ZMD_ERR_INVALID_ARGUMENT);
+    CHECK(strcmp(zmd_error_name(ZMD_ERR_INVALID_ARGUMENT), "INVALID_ARGUMENT") == 0);
+    CHECK(strstr(zmd_last_error_message(), "INVALID_ARGUMENT") != NULL);
+
+    zmd_error_info_t info;
+    CHECK(zmd_last_error_info(&info) == true);
+    CHECK(info.code == ZMD_ERR_INVALID_ARGUMENT);
+    CHECK(strcmp(info.name, "INVALID_ARGUMENT") == 0);
+    CHECK(zmd_last_error_info(NULL) == false);
 
     zmd_str_t bad_html = zmd_to_html(NULL, 10, false);
     CHECK(bad_html.ptr == NULL && bad_html.len == 0);
+    CHECK(zmd_last_error_code() == ZMD_ERR_INVALID_ARGUMENT);
     zmd_string_free(bad_html);
 
     zmd_str_t bad_doc_html = zmd_doc_to_html(NULL, false);
     CHECK(bad_doc_html.ptr == NULL && bad_doc_html.len == 0);
+    CHECK(zmd_last_error_code() == ZMD_ERR_INVALID_ARGUMENT);
     zmd_string_free(bad_doc_html);
 
+    /* Deep blockquote nesting (> max_nesting_depth = 256) on line 2 triggers DEPTH_LIMIT_EXCEEDED */
+    const char *prefix = "ok\n";
+    size_t depth = 280;
+    size_t deep_len = strlen(prefix) + depth * 2 + 1;
+    char *deep = (char *)malloc(deep_len);
+    CHECK(deep != NULL);
+    memcpy(deep, prefix, strlen(prefix));
+    for (size_t i = 0; i < depth; ++i) {
+        deep[strlen(prefix) + i * 2] = '>';
+        deep[strlen(prefix) + i * 2 + 1] = ' ';
+    }
+    deep[deep_len - 1] = 'x';
+    zmd_str_t deep_html = zmd_to_html(deep, deep_len, false);
+    free(deep);
+    CHECK(deep_html.ptr == NULL && deep_html.len == 0);
+    CHECK(zmd_last_error_code() == ZMD_ERR_DEPTH_LIMIT_EXCEEDED);
+    CHECK(zmd_last_error_info(&info) == true);
+    CHECK(strcmp(info.name, "DEPTH_LIMIT_EXCEEDED") == 0);
+    CHECK(info.line == 2);
+    CHECK(info.offset >= strlen(prefix));
+
+    /* Valid empty input clears thread-local error state */
     zmd_str_t empty_html = zmd_to_html("", 0, false);
     CHECK(empty_html.ptr != NULL && empty_html.len == 0);
+    CHECK(zmd_last_error_code() == ZMD_ERR_OK);
+    CHECK(zmd_last_error_info(&info) == false);
+    CHECK(strcmp(zmd_last_error_message(), "") == 0);
     zmd_string_free(empty_html);
 
     zmd_str_t empty_null_html = zmd_to_html(NULL, 0, false);

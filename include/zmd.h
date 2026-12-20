@@ -12,6 +12,27 @@ extern "C" {
 #define ZMD_ABI_VERSION  1u
 #define ZMD_NODE_INVALID 0xFFFFFFFFu
 
+/* Stable C-ABI v1 error codes (returned by zmd_last_error_code / zmd_error_info_t.code) */
+#define ZMD_ERR_OK                   0u
+#define ZMD_ERR_INPUT_TOO_LARGE      1u
+#define ZMD_ERR_NODE_LIMIT_EXCEEDED  2u
+#define ZMD_ERR_DEPTH_LIMIT_EXCEEDED 3u
+#define ZMD_ERR_OUT_OF_MEMORY        4u
+#define ZMD_ERR_INVALID_ARGUMENT     5u
+
+/* Thread-local diagnostic information populated on parse/render failure.
+ * Lifetime: `name` points to static read-only storage; `message` points to an internal
+ * thread-local buffer valid ONLY until the next zmd_* call on the same thread.
+ * Callers MUST NOT pass `name` or `message` to free(). */
+typedef struct {
+    uint32_t code;       /* 0 = ZMD_ERR_OK, 1..5 = ZMD_ERR_* */
+    const char *name;    /* Stable SCREAMING_SNAKE_CASE code, e.g. "DEPTH_LIMIT_EXCEEDED" */
+    const char *message; /* Human-readable message (thread-local, do NOT free) */
+    size_t offset;       /* 0-based byte offset in input (0 if N/A) */
+    uint32_t line;       /* 1-based line number (0 if N/A) */
+    uint32_t column;     /* 1-based column number (0 if N/A) */
+} zmd_error_info_t;
+
 typedef struct ZMdDocument ZMdDocument;
 typedef struct ZMdNode ZMdNode;
 
@@ -43,6 +64,15 @@ typedef enum {
 
 uint32_t zmd_abi_version(void);
 const char *zmd_version(void);
+
+/* Thread-local error diagnostics (cleared on every zmd_to_html / zmd_parse / zmd_doc_to_html call).
+ * `zmd_last_error_message()` points to an internal thread-local buffer valid ONLY
+ * until the next zmd_* call on the same thread; callers MUST NOT free() it. */
+uint32_t zmd_last_error_code(void);
+const char *zmd_error_name(uint32_t code);
+const char *zmd_last_error_message(void);
+/* Populates `out` and returns true if the last call failed; returns false if OK or out == NULL. */
+bool zmd_last_error_info(zmd_error_info_t *out);
 
 /* One-shot Markdown -> HTML5 conversion. Free result with zmd_string_free.
  * Returns {NULL, 0} on error or invalid FFI input (input == NULL && input_len > 0);

@@ -122,3 +122,38 @@ test "entities table has only semicolon-terminated entries in strict lexicograph
     try testing.expect(zmd.entities.decodeEntity("&amp") == null);
     try testing.expect(zmd.entities.decodeEntity("&AElig") == null);
 }
+
+test "structured Diagnostic reports code, line, column, offset on depth limit" {
+    const alloc = testing.allocator;
+
+    // 1. Valid Markdown clears diagnostic
+    var ok_diag = zmd.Diagnostic{ .code = .depth_limit_exceeded, .line = 9, .column = 3, .offset = 20 };
+    const ok_html = try zmd.toHtmlWithDiagnostic(alloc, "# Hi\n", .{}, &ok_diag);
+    defer alloc.free(ok_html);
+    try testing.expectEqual(zmd.ErrorCode.ok, ok_diag.code);
+    try testing.expectEqual(@as(u32, 0), ok_diag.line);
+
+    // 2. Excessively nested blockquotes on line 3 -> DEPTH_LIMIT_EXCEEDED with exact line & offset
+    const prefix = "# Title\n\n";
+    const depth = zmd.limits.max_nesting_depth + 20;
+    const buf = try alloc.alloc(u8, prefix.len + depth * 2 + 1);
+    defer alloc.free(buf);
+    @memcpy(buf[0..prefix.len], prefix);
+    for (0..depth) |i| {
+        buf[prefix.len + i * 2] = '>';
+        buf[prefix.len + i * 2 + 1] = ' ';
+    }
+    buf[prefix.len + depth * 2] = 'x';
+
+    var d1: zmd.Diagnostic = .{};
+    try testing.expectError(error.DepthLimitExceeded, zmd.parseWithDiagnostic(alloc, buf, &d1));
+    try testing.expectEqual(zmd.ErrorCode.depth_limit_exceeded, d1.code);
+    try testing.expectEqualStrings("DEPTH_LIMIT_EXCEEDED", zmd.diagnostic.codeName(d1.code));
+    try testing.expectEqual(@as(u32, 3), d1.line);
+    try testing.expect(d1.column >= 1);
+    try testing.expect(d1.offset >= prefix.len);
+
+    var msg_buf: [256]u8 = undefined;
+    const msg = zmd.diagnostic.formatMessage(&msg_buf, d1);
+    try testing.expect(std.mem.indexOf(u8, msg, "Markdown [DEPTH_LIMIT_EXCEEDED] at 3:") != null);
+}

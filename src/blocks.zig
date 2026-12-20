@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const ent = @import("entities.zig");
 const limits = @import("limits.zig");
+const diagnostic = @import("diagnostic.zig");
 
 pub const BlockParser = struct {
     doc: *ast.Document,
@@ -17,6 +18,8 @@ pub const BlockParser = struct {
     last_matched_container: *ast.Node,
     all_closed: bool = true,
     tip_depth: usize = 0,
+    line_num: u32 = 0,
+    line_offset: usize = 0,
 
     // Current line state
     line: []const u8 = "",
@@ -30,6 +33,15 @@ pub const BlockParser = struct {
     partially_consumed_tab: bool = false,
 
     pub fn parse(doc: *ast.Document, scratch: Allocator, input: []const u8) ast.ParseError!void {
+        return parseWithDiagnostic(doc, scratch, input, null);
+    }
+
+    pub fn parseWithDiagnostic(
+        doc: *ast.Document,
+        scratch: Allocator,
+        input: []const u8,
+        diag: ?*diagnostic.Diagnostic,
+    ) ast.ParseError!void {
         const alloc = doc.allocator();
         var bp = BlockParser{
             .doc = doc,
@@ -58,6 +70,8 @@ pub const BlockParser = struct {
         var i: usize = 0;
         while (i < clean.len) {
             const line_start = i;
+            bp.line_num +|= 1;
+            bp.line_offset = line_start;
             while (i < clean.len and clean[i] != '\n' and clean[i] != '\r') : (i += 1) {}
             const line = clean[line_start..i];
             if (i < clean.len) {
@@ -68,14 +82,36 @@ pub const BlockParser = struct {
                     i += 1;
                 }
             }
-            try bp.incorporateLine(line);
+            bp.incorporateLine(line) catch |err| {
+                if (diag) |d| {
+                    const code = diagnostic.parseErrorToCode(err);
+                    if (code == .out_of_memory) {
+                        d.* = .{ .code = code };
+                    } else {
+                        const rel = @min(bp.offset, bp.line.len);
+                        d.* = .{
+                            .code = code,
+                            .offset = bp.line_offset + rel,
+                            .line = bp.line_num,
+                            .column = @intCast(@min(rel + 1, std.math.maxInt(u32))),
+                        };
+                    }
+                }
+                return err;
+            };
         }
 
         while (bp.tip != doc.root) {
-            try bp.finalize(bp.tip);
+            bp.finalize(bp.tip) catch |err| {
+                if (diag) |d| d.* = .{ .code = diagnostic.parseErrorToCode(err) };
+                return err;
+            };
             bp.tip = bp.tip.parent orelse doc.root;
         }
-        try bp.finalize(doc.root);
+        bp.finalize(doc.root) catch |err| {
+            if (diag) |d| d.* = .{ .code = diagnostic.parseErrorToCode(err) };
+            return err;
+        };
     }
 
     fn findNextNonspace(self: *BlockParser) void {
