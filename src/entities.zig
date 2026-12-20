@@ -2,7 +2,7 @@
 //! unescaping, and Unicode punctuation / whitespace classification.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const entities_table = @import("entities_table.zig");
+pub const entities_table = @import("entities_table.zig");
 
 /// Branchless comptime lookup table for CommonMark §2.4 ASCII punctuation characters.
 pub const ASCII_PUNCT_TABLE: [128]bool = blk: {

@@ -16,7 +16,7 @@ pub const ListType = ast.ListType;
 pub const ParseError = ast.ParseError;
 pub const RenderOptions = renderer.RenderOptions;
 
-pub const version = "0.1.1";
+pub const version = "1.0.0";
 pub const abi_version: u32 = 1;
 
 pub fn parse(backing_alloc: Allocator, input: []const u8) ParseError!Document {

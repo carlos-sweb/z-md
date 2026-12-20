@@ -52,7 +52,7 @@ pub fn build(b: *std.Build) void {
             .linkage = .dynamic,
             .root_module = mod,
         });
-        lib.installHeader(b.path("include/zmd.h"), "zmd.h");
+        if (!build_static) lib.installHeader(b.path("include/zmd.h"), "zmd.h");
         const inst = b.addInstallArtifact(lib, .{});
         lib_step.dependOn(&inst.step);
         b.getInstallStep().dependOn(&inst.step);
@@ -69,6 +69,14 @@ pub fn build(b: *std.Build) void {
         });
         const t = b.addTest(.{ .root_module = t_mod });
         test_step.dependOn(&b.addRunArtifact(t).step);
+
+        const c_api_unit_mod = b.createModule(.{
+            .root_source_file = b.path("src/c_api.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        const c_api_unit_t = b.addTest(.{ .root_module = c_api_unit_mod });
+        test_step.dependOn(&b.addRunArtifact(c_api_unit_t).step);
     }
 
     // Official CommonMark 0.31.2 Conformance Suite runner (652 cases)
@@ -108,7 +116,7 @@ pub fn build(b: *std.Build) void {
     });
     c_mod.addCSourceFile(.{
         .file = b.path("tests/c_abi_test.c"),
-        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror" },
     });
     c_mod.addIncludePath(b.path("include"));
     const c_exe = b.addExecutable(.{

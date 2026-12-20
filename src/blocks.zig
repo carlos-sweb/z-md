@@ -567,11 +567,15 @@ pub const BlockParser = struct {
     fn extractLinkRefDefs(self: *BlockParser, para: *ast.Node) ast.ParseError!void {
         var text = para.literal.items;
         var consumed_total: usize = 0;
-        while (text.len > 0 and text[0] == '[') {
-            const consumed = try self.parseLinkRefDef(text);
+        while (text.len > 0) {
+            var lead: usize = 0;
+            while (lead < 3 and lead < text.len and text[lead] == ' ') : (lead += 1) {}
+            if (lead >= text.len or text[lead] != '[') break;
+            const consumed = try self.parseLinkRefDef(text[lead..]);
             if (consumed == 0) break;
-            text = text[consumed..];
-            consumed_total += consumed;
+            const step = lead + consumed;
+            text = text[step..];
+            consumed_total += step;
         }
         if (consumed_total > 0) {
             const rem_len = para.literal.items.len - consumed_total;

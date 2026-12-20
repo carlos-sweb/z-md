@@ -75,3 +75,50 @@ test "unclosed backticks and HTML comments complete in linear time" {
     defer alloc.free(html);
     try testing.expect(html.len > 5000);
 }
+
+test "multiple link reference definitions with 1-3 spaces indentation (CommonMark §4.7)" {
+    const alloc = testing.allocator;
+
+    // 1, 2, and 3 spaces of leading indentation in the same paragraph followed by text
+    const md =
+        \\   [a]: /a "Title A"
+        \\  [b]: /b
+        \\ [c]: /c
+        \\[a] [b] [c]
+    ;
+    const html = try zmd.toHtml(alloc, md, .{});
+    defer alloc.free(html);
+    try testing.expectEqualStrings(
+        "<p><a href=\"/a\" title=\"Title A\">a</a> <a href=\"/b\">b</a> <a href=\"/c\">c</a></p>\n",
+        html,
+    );
+
+    // 4 spaces of indentation at block start is an indented code block, NOT a link ref def (§4.7 Ex 211)
+    const md4 =
+        \\    [d]: /d
+        \\
+        \\[d]
+    ;
+    const html4 = try zmd.toHtml(alloc, md4, .{});
+    defer alloc.free(html4);
+    try testing.expectEqualStrings(
+        "<pre><code>[d]: /d\n</code></pre>\n<p>[d]</p>\n",
+        html4,
+    );
+}
+
+test "entities table has only semicolon-terminated entries in strict lexicographical order" {
+    const entries = zmd.entities.entities_table.entries;
+    try testing.expect(entries.len > 2000);
+    for (entries, 0..) |entry, i| {
+        try testing.expect(entry.name.len > 0 and entry.name[entry.name.len - 1] == ';');
+        if (i > 0) {
+            try testing.expectEqual(std.math.Order.lt, std.mem.order(u8, entries[i - 1].name, entry.name));
+        }
+    }
+    // Semicolon-terminated entities decode; legacy without semicolon does not
+    try testing.expect(zmd.entities.decodeEntity("&amp;") != null);
+    try testing.expect(zmd.entities.decodeEntity("&AElig;") != null);
+    try testing.expect(zmd.entities.decodeEntity("&amp") == null);
+    try testing.expect(zmd.entities.decodeEntity("&AElig") == null);
+}
